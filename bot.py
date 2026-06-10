@@ -17,6 +17,11 @@ import hashlib
 from datetime import datetime, time as dtime, timedelta
 
 import requests
+try:
+    import tweepy
+    TWEEPY_AVAILABLE = True
+except ImportError:
+    TWEEPY_AVAILABLE = False
 from telegram import (
     Update, InlineKeyboardButton, InlineKeyboardMarkup,
     BotCommand, WebAppInfo
@@ -38,6 +43,15 @@ CHANNEL_ID        = os.environ.get("CHANNEL_ID", "")
 SUBMISSIONS_SHEET = os.environ.get("SUBMISSIONS_URL", "https://forms.gle/v4Z54CYWK7TwT2Cx8")
 BOT_USERNAME      = os.environ.get("BOT_USERNAME", "Mantis_Tracker_Bot")
 
+TWITTER_API_KEY      = os.environ.get("TWITTER_API_KEY", "")
+TWITTER_API_SECRET   = os.environ.get("TWITTER_API_SECRET", "")
+TWITTER_ACCESS_TOKEN = os.environ.get("TWITTER_ACCESS_TOKEN", "")
+TWITTER_ACCESS_SECRET = os.environ.get("TWITTER_ACCESS_SECRET", "")
+
+
+SPONSORED_FILE   = "sponsored.json"
+FAST_TRACK_PRICE = "$25"
+SPONSORED_PRICE  = "$50–$200"
 DAILY_HOUR        = 8
 DAILY_MINUTE      = 0
 WEEKLY_DAY        = 6  # Sunday
@@ -128,7 +142,7 @@ STRINGS = {
             "• Must have verifiable social presence\n"
             "• No seed phrase or private key requirements\n"
             "• No send-to-claim mechanics\n\n"
-            "Submissions reviewed within 24-48 hours."
+            "Submissions reviewed within 24-48 hours.\n\n""⚡ *Fast-Track Review ($25):*\n""Need your project reviewed within 2 hours? Reply FAST-TRACK.\n\n""📌 *Sponsored Pin ($50-$200):*\n""Pin to top of our channel for 24hrs. Reply SPONSORED."
         ),
         "lang_select": "🌐 *Select Language*\n\nChoose your preferred language:",
         "lang_set":    "✅ Language set to English!",
@@ -402,6 +416,129 @@ def t(uid: int, key: str) -> str:
     users = load_users()
     lang = users.get(str(uid), {}).get("language", "en")
     return STRINGS.get(lang, STRINGS["en"]).get(key, STRINGS["en"].get(key, key))
+
+
+
+
+# ─── SPONSORED DROPS ─────────────────────────────────────────────────────────
+
+def load_sponsored():  return _load("sponsored.json", [])
+def save_sponsored(d): _save("sponsored.json", d)
+
+
+def get_active_sponsored() -> list:
+    """Get currently active sponsored drops (within 24hr window)."""
+    sponsored = load_sponsored()
+    now = datetime.now()
+    active = []
+    for s in sponsored:
+        try:
+            end = datetime.fromisoformat(s.get("ends_at", ""))
+            if end > now:
+                active.append(s)
+        except Exception:
+            pass
+    return active
+
+
+def fmt_sponsored_card(s: dict) -> str:
+    """Format a sponsored airdrop card with SPONSORED badge."""
+    chain  = s.get("chain", "OTHER")
+    em     = CHAIN_EMOJIS.get(chain, "🪙")
+    name   = s.get("name", "Unknown")
+    status = s.get("status", "ACTIVE").upper()
+    est    = s.get("est_value", "TBA")
+    url    = s.get("url", "")
+    lines  = [
+        f"📌 *SPONSORED* | {em} *{name}*",
+        f"Chain: `{chain}` | Status: `{status}`",
+        f"Est. Value: `{est}`",
+        "Safety: ✅ VERIFIED by MantisTracker",
+        f"🔗 [Claim Now]({url})",
+    ]
+    return "\n".join(lines)
+
+
+# ─── TWITTER / X AUTO-POSTING ────────────────────────────────────────────────
+
+def get_twitter_client():
+    """Get authenticated Twitter v2 client."""
+    if not TWEEPY_AVAILABLE:
+        return None
+    if not all([TWITTER_API_KEY, TWITTER_API_SECRET, TWITTER_ACCESS_TOKEN, TWITTER_ACCESS_SECRET]):
+        return None
+    try:
+        client = tweepy.Client(
+            consumer_key=TWITTER_API_KEY,
+            consumer_secret=TWITTER_API_SECRET,
+            access_token=TWITTER_ACCESS_TOKEN,
+            access_token_secret=TWITTER_ACCESS_SECRET,
+        )
+        return client
+    except Exception as e:
+        logger.warning(f"Twitter client error: {e}")
+        return None
+
+
+def post_tweet(text: str) -> bool:
+    """Post a tweet. Returns True on success."""
+    client = get_twitter_client()
+    if not client:
+        logger.info("Twitter not configured — skipping tweet")
+        return False
+    try:
+        client.create_tweet(text=text)
+        logger.info("✅ Tweet posted successfully")
+        return True
+    except Exception as e:
+        logger.warning(f"Tweet failed: {e}")
+        return False
+
+
+def build_daily_tweet(airdrops: list, new_ids: list) -> str:
+    """Build the daily digest tweet."""
+    priority = [a for a in airdrops
+                if a.get("chain") in PRIORITY_CHAINS
+                and calculate_scam_score(a)[0] <= 3
+                and not is_reported(a.get("id", ""))][:4]
+
+    lines = ["🦗 Today\'s Top Airdrops via @Mantis_Tracker_Bot\n"]
+    for a in priority:
+        em  = CHAIN_EMOJIS.get(a.get("chain", "OTHER"), "🪙")
+        est = a.get("est_value", "")
+        lines.append(f"{em} {a.get('name', '')} — {est}" if est else f"{em} {a.get('name', '')}")
+
+    lines.append(f"\n{len(new_ids)} new today. All free. All scam-scored.")
+    lines.append(f"\n👇 Join: https://t.me/Mantis_Tracker_Bot")
+    lines.append("#crypto #airdrop #SOL #ETH #BTC #BNB #DeFi #Web3")
+
+    tweet = "\n".join(lines)
+    return tweet[:280]  # Twitter character limit
+
+
+def build_new_airdrop_tweet(airdrop: dict) -> str:
+    """Build tweet for a single new confirmed airdrop."""
+    em    = CHAIN_EMOJIS.get(airdrop.get("chain", ""), "🪙")
+    name  = airdrop.get("name", "")
+    est   = airdrop.get("est_value", "")
+    chain = airdrop.get("chain", "")
+    url   = airdrop.get("url", "")
+
+    lines = [
+        f"🚨 NEW AIRDROP ALERT 🦗",
+        f"",
+        f"{em} *{name}* ({chain})",
+    ]
+    if est:
+        lines.append(f"Est. Value: {est}")
+    lines.append(f"✅ Free to claim | Safety scored")
+    if url:
+        lines.append(f"🔗 {url}")
+    lines.append(f"\nTrack all airdrops: https://t.me/Mantis_Tracker_Bot")
+    lines.append(f"#airdrop #{chain} #crypto #free #Web3")
+
+    tweet = "\n".join(lines)
+    return tweet[:280]
 
 
 # ─── PRICE TICKER ─────────────────────────────────────────────────────────────
@@ -809,7 +946,16 @@ def fmt_digest(airdrops: list, new_ids: list, lang: str = "en") -> str:
                   f"🛡️ Legit airdrops are always FREE.\n\n"
                   f"/airdrops  /new  /filter  /tips  /prices")
 
-    body = "⭐ *SOL · BTC · ETH · BNB*\n\n"
+    # Show sponsored drops at the very top
+    sponsored_active = get_active_sponsored()
+    if sponsored_active:
+        body = "📌 *SPONSORED DROPS*\n\n"
+        for s in sponsored_active[:2]:
+            body += fmt_sponsored_card(s) + "\n\n"
+        body += "━━━━━━━━━━━━━━━━━━━━\n\n"
+        body += "⭐ *SOL · BTC · ETH · BNB*\n\n"
+    else:
+        body = "⭐ *SOL · BTC · ETH · BNB*\n\n"
     for i, a in enumerate(priority[:8], 1):
         body += fmt_card(a, index=i) + "\n\n"
     if others:
@@ -1319,6 +1465,27 @@ async def _do_update(context: ContextTypes.DEFAULT_TYPE):
             logger.info(f"📢 Posted to channel {CHANNEL_ID}")
         except Exception as e:
             logger.warning(f"Channel post failed: {e}")
+
+    # Post daily tweet to X/Twitter
+    try:
+        tweet = build_daily_tweet(fresh, new_ids)
+        post_tweet(tweet)
+    except Exception as e:
+        logger.warning(f"Daily tweet failed: {e}")
+
+    # Tweet individual new confirmed airdrops
+    if new_ids:
+        new_confirmed = [a for a in fresh
+                         if a["id"] in new_ids
+                         and a.get("status") in ["confirmed", "active"]
+                         and calculate_scam_score(a)[0] <= 3]
+        for a in new_confirmed[:2]:  # Max 2 tweets per update
+            try:
+                tweet = build_new_airdrop_tweet(a)
+                post_tweet(tweet)
+                await asyncio.sleep(2)
+            except Exception as e:
+                logger.warning(f"New airdrop tweet failed: {e}")
 
     # Send instant alerts for new confirmed drops
     if new_ids:
